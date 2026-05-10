@@ -3,24 +3,33 @@ import React, { createContext, useContext, useState } from 'react';
 const AppContext = createContext();
 
 export const AppProvider = ({ children }) => {
-  // Read synchronously so Layout never sees null on first render
-  const [rmId, setRmId] = useState(() => {
-    const stored = localStorage.getItem('rmId');
-    return stored ? parseInt(stored, 10) : null;
+  const [auth, setAuth] = useState(() => {
+    const s = localStorage.getItem('auth');
+    return s ? JSON.parse(s) : null;
   });
 
-  const login = (id) => {
-    setRmId(id);
-    localStorage.setItem('rmId', id);
+  const login = async (serverUrl) => {
+    const res = await fetch(`${serverUrl}/api/login`, { method: 'POST' });
+    if (!res.ok) throw new Error(`Server responded ${res.status}`);
+    const { token, rmId } = await res.json();
+    const authData = { token, serverUrl, rmId };
+    setAuth(authData);
+    localStorage.setItem('auth', JSON.stringify(authData));
   };
 
   const logout = () => {
-    setRmId(null);
-    localStorage.removeItem('rmId');
+    setAuth(null);
+    localStorage.removeItem('auth');
   };
 
   return (
-    <AppContext.Provider value={{ rmId, login, logout }}>
+    <AppContext.Provider value={{
+      rmId:      auth?.rmId      ?? null,
+      token:     auth?.token     ?? null,
+      serverUrl: auth?.serverUrl ?? null,
+      login,
+      logout,
+    }}>
       {children}
     </AppContext.Provider>
   );

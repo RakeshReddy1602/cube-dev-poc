@@ -1,10 +1,8 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { useCubeQuery } from '@cubejs-client/react';
+import { useAppContext } from '../AppContext';
 import { ArrowLeft, Download, TrendingUp, DollarSign, PieChart, Activity } from 'lucide-react';
 
-// Pure Newton-Raphson XIRR implementation (no library dependency)
-// cashFlows: [{ amount: number, when: Date }]
 function calcXirr(cashFlows, guess = 0.1) {
   if (!cashFlows || cashFlows.length < 2) return 0;
   const hasPositive = cashFlows.some(c => c.amount > 0);
@@ -30,140 +28,156 @@ function calcXirr(cashFlows, guess = 0.1) {
   return rate;
 }
 
-// Helper to format currency
-const formatCurrency = (val) => {
-  return new Intl.NumberFormat('en-IN', {
-    style: 'currency',
-    currency: 'INR',
-    maximumFractionDigits: 0
-  }).format(val || 0);
+const formatCurrency = (val) =>
+  new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 }).format(val || 0);
+
+// holdingsRows and txnRows are plain arrays from the BE (same shape as Cube.js resultSet.tablePivot())
+const processDashboardData = (holdingsRows, txnRows) => {
+  if (!holdingsRows || !txnRows) return { holdingsData: [], transactionsData: [], stats: {} };
+
+  const txns = txnRows.map(t => ({
+    date:   new Date(t.date),
+    type:   t.type,
+    quantity: parseFloat(t.quantity),
+    price:    parseFloat(t.price),
+    symbol:   t.symbol,
+    amount:   parseFloat(t.quantity) * parseFloat(t.price),
+  }));
+
+  const holds = holdingsRows.map(h => {
+    const investedValue = parseFloat(h.totalValue || 0);
+    const currentMarketValue = investedValue * 1.15;
+    return {
+      symbol:   h.symbol,
+      name:     h.name,
+      avgCost:  parseFloat(h.avgCost),
+      quantity: parseFloat(h.quantity),
+      investedValue,
+      currentMarketValue,
+      profitLoss: currentMarketValue - investedValue,
+    };
+  });
+
+  const totalInvested = holds.reduce((s, h) => s + h.investedValue, 0);
+  const totalMarketValue = holds.reduce((s, h) => s + h.currentMarketValue, 0);
+  const totalProfitLoss = totalMarketValue - totalInvested;
+
+  let overallXirr = 0;
+  try {
+    const cashFlows = txns.map(t => ({ amount: t.type === 'Buy' ? -t.amount : t.amount, when: t.date }));
+    if (totalMarketValue > 0) cashFlows.push({ amount: totalMarketValue, when: new Date() });
+    overallXirr = cashFlows.length > 1 ? calcXirr(cashFlows) : 0;
+  } catch (e) {
+    console.error('XIRR calculation failed', e);
+  }
+
+  holds.forEach(h => {
+    try {
+      const cf = txns
+        .filter(t => t.symbol === h.symbol)
+        .map(t => ({ amount: t.type === 'Buy' ? -t.amount : t.amount, when: t.date }));
+      if (h.currentMarketValue > 0) cf.push({ amount: h.currentMarketValue, when: new Date() });
+      h.xirr = cf.length > 1 ? calcXirr(cf) : 0;
+    } catch { h.xirr = 0; }
+  });
+
+  return { holdingsData: holds, transactionsData: txns, stats: { totalInvested, totalMarketValue, totalProfitLoss, overallXirr } };
 };
 
 export default function ClientDashboard() {
   const { clientId } = useParams();
   const navigate = useNavigate();
+  const { token, serverUrl } = useAppContext();
+  const [isExporting, setIsExporting] = useState(false);
 
-  // Query Holdings
-  const { resultSet: holdingsRes, isLoading: holdingsLoading, error: holdingsError } = useCubeQuery({
-    measures: ['Holding.totalQuantity', 'Holding.totalValue'],
-    dimensions: ['Instrument.symbol', 'Instrument.name', 'Holding.avgCost'],
-    filters: [{ member: 'User.id', operator: 'equals', values: [clientId] }]
-  });
+  const [holdingsRows, setHoldingsRows] = useState(null);
+  const [txnRows, setTxnRows] = useState(null);
+  const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState(null);
 
-  // Query Transactions
-  const { resultSet: txnRes, isLoading: txnLoading, error: txnError } = useCubeQuery({
-    dimensions: ['Transaction.date', 'Transaction.type', 'Transaction.quantity', 'Transaction.price', 'Instrument.symbol'],
-    filters: [{ member: 'User.id', operator: 'equals', values: [clientId] }],
-    order: { 'Transaction.date': 'desc' }
-  });
-
-  const { holdingsData, transactionsData, stats } = useMemo(() => {
-    if (!holdingsRes || !txnRes) return { holdingsData: [], transactionsData: [], stats: {} };
-
-    const txns = txnRes.tablePivot().map(t => ({
-      date: new Date(t['Transaction.date']),
-      type: t['Transaction.type'],
-      quantity: parseFloat(t['Transaction.quantity']),
-      price: parseFloat(t['Transaction.price']),
-      symbol: t['Instrument.symbol'],
-      amount: parseFloat(t['Transaction.quantity']) * parseFloat(t['Transaction.price'])
-    }));
-
-    const holds = holdingsRes.tablePivot().map(h => {
-      const investedValue = parseFloat(h['Holding.totalValue'] || 0);
-      const currentMarketValue = investedValue * 1.15; // Mock 15% return for demo
-      return {
-        symbol: h['Instrument.symbol'],
-        name: h['Instrument.name'],
-        avgCost: parseFloat(h['Holding.avgCost']),
-        quantity: parseFloat(h['Holding.totalQuantity']),
-        investedValue,
-        currentMarketValue,
-        profitLoss: currentMarketValue - investedValue
-      };
-    });
-
-    const totalInvested = holds.reduce((sum, h) => sum + h.investedValue, 0);
-    const totalMarketValue = holds.reduce((sum, h) => sum + h.currentMarketValue, 0);
-    const totalProfitLoss = totalMarketValue - totalInvested;
-
-    // Calculate overall XIRR
-    let overallXirr = 0;
-    try {
-      const cashFlows = txns.map(t => ({
-        amount: t.type === 'Buy' ? -t.amount : t.amount,
-        when: t.date
-      }));
-      // Add current holding value as final positive cash flow today
-      if (totalMarketValue > 0) {
-        cashFlows.push({ amount: totalMarketValue, when: new Date() });
-      }
-      overallXirr = cashFlows.length > 1 ? calcXirr(cashFlows) : 0;
-    } catch (e) {
-      console.error("XIRR calculation failed", e);
-    }
-
-    // Calculate XIRR per instrument
-    holds.forEach(h => {
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
       try {
-        const instTxns = txns.filter(t => t.symbol === h.symbol);
-        const cf = instTxns.map(t => ({
-          amount: t.type === 'Buy' ? -t.amount : t.amount,
-          when: t.date
-        }));
-        if (h.currentMarketValue > 0) {
-          cf.push({ amount: h.currentMarketValue, when: new Date() });
-        }
-        h.xirr = cf.length > 1 ? calcXirr(cf) : 0;
+        const headers = { Authorization: `Bearer ${token}` };
+        const [hRes, tRes] = await Promise.all([
+          fetch(`${serverUrl}/api/client/${clientId}/holdings`,    { headers }),
+          fetch(`${serverUrl}/api/client/${clientId}/transactions`, { headers }),
+        ]);
+        if (!hRes.ok || !tRes.ok) throw new Error('Failed to fetch client data');
+        const [h, t] = await Promise.all([hRes.json(), tRes.json()]);
+        if (!cancelled) { setHoldingsRows(h); setTxnRows(t); }
       } catch (e) {
-        h.xirr = 0;
+        if (!cancelled) setError(e);
+      } finally {
+        if (!cancelled) setIsLoading(false);
       }
-    });
-
-    return { 
-      holdingsData: holds, 
-      transactionsData: txns,
-      stats: { totalInvested, totalMarketValue, totalProfitLoss, overallXirr } 
     };
-  }, [holdingsRes, txnRes]);
+    load();
+    return () => { cancelled = true; };
+  }, [clientId, serverUrl, token]);
 
-  const isLoading = holdingsLoading || txnLoading;
-  const error = holdingsError || txnError;
+  const { holdingsData, transactionsData, stats } = useMemo(
+    () => processDashboardData(holdingsRows, txnRows),
+    [holdingsRows, txnRows]
+  );
 
   const downloadCSV = (filename, csvContent) => {
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.setAttribute("href", url);
-    link.setAttribute("download", filename);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
   };
 
-  const exportSummary = () => {
-    const header = "Metric,Value\n";
-    const content = `Total Invested,${stats.totalInvested}
-Current Value,${stats.totalMarketValue}
-Total Profit/Loss,${stats.totalProfitLoss}
-Overall XIRR,${(stats.overallXirr * 100).toFixed(2)}%`;
-    downloadCSV(`client_${clientId}_summary.csv`, header + content);
+  // Re-fetches fresh data from BE for exports (same endpoints, no cache)
+  const fetchFresh = async () => {
+    const headers = { Authorization: `Bearer ${token}` };
+    const [hRes, tRes] = await Promise.all([
+      fetch(`${serverUrl}/api/client/${clientId}/holdings`,    { headers }),
+      fetch(`${serverUrl}/api/client/${clientId}/transactions`, { headers }),
+    ]);
+    return processDashboardData(await hRes.json(), await tRes.json());
   };
 
-  const exportHoldings = () => {
-    const header = "Instrument,Symbol,Quantity,Avg Cost,Invested Value,Current Value,Profit/Loss,XIRR\n";
-    const content = holdingsData.map(h => 
-      `"${h.name}",${h.symbol},${h.quantity},${h.avgCost},${h.investedValue},${h.currentMarketValue},${h.profitLoss},${(h.xirr * 100).toFixed(2)}%`
-    ).join("\n");
-    downloadCSV(`client_${clientId}_holdings.csv`, header + content);
+  const exportSummary = async () => {
+    setIsExporting(true);
+    try {
+      const { stats } = await fetchFresh();
+      downloadCSV(`client_${clientId}_summary.csv`,
+        `Metric,Value\nTotal Invested,${stats.totalInvested}\nCurrent Value,${stats.totalMarketValue}\nTotal Profit/Loss,${stats.totalProfitLoss}\nOverall XIRR,${(stats.overallXirr * 100).toFixed(2)}%`
+      );
+    } catch { alert('Export failed.'); }
+    finally { setIsExporting(false); }
   };
 
-  const exportTransactions = () => {
-    const header = "Date,Symbol,Type,Quantity,Price,Amount\n";
-    const content = transactionsData.map(t => 
-      `${t.date.toISOString().split('T')[0]},${t.symbol},${t.type},${t.quantity},${t.price},${t.amount}`
-    ).join("\n");
-    downloadCSV(`client_${clientId}_transactions.csv`, header + content);
+  const exportHoldings = async () => {
+    setIsExporting(true);
+    try {
+      const { holdingsData } = await fetchFresh();
+      const header = 'Instrument,Symbol,Quantity,Avg Cost,Invested Value,Current Value,Profit/Loss,XIRR\n';
+      const content = holdingsData.map(h =>
+        `"${h.name}",${h.symbol},${h.quantity},${h.avgCost},${h.investedValue},${h.currentMarketValue},${h.profitLoss},${(h.xirr * 100).toFixed(2)}%`
+      ).join('\n');
+      downloadCSV(`client_${clientId}_holdings.csv`, header + content);
+    } catch { alert('Export failed.'); }
+    finally { setIsExporting(false); }
+  };
+
+  const exportTransactions = async () => {
+    setIsExporting(true);
+    try {
+      const { transactionsData } = await fetchFresh();
+      const header = 'Date,Symbol,Type,Quantity,Price,Amount\n';
+      const content = transactionsData.map(t =>
+        `${t.date.toISOString().split('T')[0]},${t.symbol},${t.type},${t.quantity},${t.price},${t.amount}`
+      ).join('\n');
+      downloadCSV(`client_${clientId}_transactions.csv`, header + content);
+    } catch { alert('Export failed.'); }
+    finally { setIsExporting(false); }
   };
 
   if (isLoading) {
@@ -186,48 +200,26 @@ Overall XIRR,${(stats.overallXirr * 100).toFixed(2)}%`;
     <div className="space-y-6">
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="flex items-center space-x-4">
-          <button 
-            onClick={() => navigate('/dashboard')}
-            className="p-2 bg-slate-800 hover:bg-slate-700 rounded-lg text-slate-300 transition-colors"
-          >
+          <button onClick={() => navigate('/dashboard')} className="p-2 bg-slate-800 hover:bg-slate-700 rounded-lg text-slate-300 transition-colors">
             <ArrowLeft size={20} />
           </button>
           <h1 className="text-3xl font-bold tracking-tight text-white">Client Portfolio</h1>
         </div>
-        
         <div className="flex space-x-3 overflow-x-auto pb-2 md:pb-0">
-          <ExportButton label="Summary" onClick={exportSummary} />
-          <ExportButton label="Holdings" onClick={exportHoldings} />
-          <ExportButton label="Transactions" onClick={exportTransactions} />
+          <ExportButton label="Summary"      onClick={exportSummary}      disabled={isExporting} />
+          <ExportButton label="Holdings"     onClick={exportHoldings}     disabled={isExporting} />
+          <ExportButton label="Transactions" onClick={exportTransactions}  disabled={isExporting} />
         </div>
       </div>
 
-      {/* Stats Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-        <StatCard 
-          title="Total Invested" 
-          value={formatCurrency(stats.totalInvested)} 
-          icon={<DollarSign size={20} className="text-indigo-400" />} 
-        />
-        <StatCard 
-          title="Current Value" 
-          value={formatCurrency(stats.totalMarketValue)} 
-          icon={<PieChart size={20} className="text-purple-400" />} 
-        />
-        <StatCard 
-          title="Total Profit/Loss" 
-          value={formatCurrency(stats.totalProfitLoss)} 
-          icon={<TrendingUp size={20} className={stats.totalProfitLoss >= 0 ? "text-emerald-400" : "text-red-400"} />} 
-        />
-        <StatCard 
-          title="Overall XIRR" 
-          value={(stats.overallXirr * 100).toFixed(2) + "%"} 
-          icon={<Activity size={20} className={stats.overallXirr >= 0 ? "text-emerald-400" : "text-red-400"} />} 
-        />
+        <StatCard title="Total Invested"   value={formatCurrency(stats.totalInvested)}   icon={<DollarSign size={20} className="text-indigo-400" />} />
+        <StatCard title="Current Value"    value={formatCurrency(stats.totalMarketValue)} icon={<PieChart   size={20} className="text-purple-400" />} />
+        <StatCard title="Total Profit/Loss" value={formatCurrency(stats.totalProfitLoss)} icon={<TrendingUp size={20} className={stats.totalProfitLoss >= 0 ? 'text-emerald-400' : 'text-red-400'} />} />
+        <StatCard title="Overall XIRR"     value={(stats.overallXirr * 100).toFixed(2) + '%'} icon={<Activity size={20} className={stats.overallXirr >= 0 ? 'text-emerald-400' : 'text-red-400'} />} />
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Holdings List */}
         <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-sm flex flex-col max-h-96">
           <div className="p-4 border-b border-slate-800 sticky top-0 bg-slate-900">
             <h2 className="text-lg font-semibold text-white">Current Holdings</h2>
@@ -263,7 +255,6 @@ Overall XIRR,${(stats.overallXirr * 100).toFixed(2)}%`;
           </div>
         </div>
 
-        {/* Transactions List */}
         <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-sm flex flex-col max-h-96">
           <div className="p-4 border-b border-slate-800 sticky top-0 bg-slate-900">
             <h2 className="text-lg font-semibold text-white">Recent Transactions</h2>
@@ -286,9 +277,7 @@ Overall XIRR,${(stats.overallXirr * 100).toFixed(2)}%`;
                     <td className="p-4">
                       <span className={`px-2 py-1 text-xs rounded-md font-medium ${
                         t.type === 'Buy' ? 'bg-emerald-500/10 text-emerald-400' : 'bg-red-500/10 text-red-400'
-                      }`}>
-                        {t.type}
-                      </span>
+                      }`}>{t.type}</span>
                     </td>
                     <td className="p-4 text-right text-slate-300">{formatCurrency(t.amount)}</td>
                   </tr>
@@ -304,26 +293,29 @@ Overall XIRR,${(stats.overallXirr * 100).toFixed(2)}%`;
 
 function StatCard({ title, value, icon }) {
   return (
-    <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 shadow-sm relative overflow-hidden group">
+    <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 shadow-sm">
       <div className="flex items-center justify-between mb-4">
         <h3 className="text-sm font-medium text-slate-400">{title}</h3>
-        <div className="p-2 bg-slate-800 rounded-lg">
-          {icon}
-        </div>
+        <div className="p-2 bg-slate-800 rounded-lg">{icon}</div>
       </div>
       <h2 className="text-2xl font-bold text-white">{value}</h2>
     </div>
   );
 }
 
-function ExportButton({ label, onClick }) {
+function ExportButton({ label, onClick, disabled }) {
   return (
-    <button 
+    <button
       onClick={onClick}
-      className="flex items-center px-4 py-2 bg-blue-600/10 hover:bg-blue-600/20 text-blue-400 text-sm font-medium rounded-lg transition-colors border border-blue-500/20 hover:border-blue-500/40 whitespace-nowrap"
+      disabled={disabled}
+      className={`flex items-center px-4 py-2 text-sm font-medium rounded-lg transition-colors border whitespace-nowrap ${
+        disabled
+          ? 'bg-slate-800 text-slate-500 border-slate-700 cursor-not-allowed'
+          : 'bg-blue-600/10 hover:bg-blue-600/20 text-blue-400 border-blue-500/20 hover:border-blue-500/40'
+      }`}
     >
       <Download size={14} className="mr-2" />
-      Export {label}
+      {disabled ? 'Exporting...' : `Export ${label}`}
     </button>
   );
 }
